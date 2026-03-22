@@ -1,6 +1,6 @@
 # VIR 方言与相关 Pass 调研报告（持续维护）
 
-更新时间：2026-03-21（UTC）
+更新时间：2026-03-22（UTC）
 
 本文档用于持续记录 buddy-mlir 仓库内 `vir`（Dynamic Vector IR）方言与相关 lowering/转换 pass 的现状、端到端可用性评估、缺口与改进建议。
 
@@ -90,6 +90,7 @@
 - 仅支持“最后一维动态”，leading dynamic dims 会 match failure
 - reduction 明确 TODO（`// TODO: Handle reductions when reduction is supported in VIR.`）
 - `linalg.index` 明确不支持
+- （2026-03-22 更新）支持 `linalg.matmul` 的专用 lowering（float、rank-2 memref），可端到端执行（见 7.2 的新用例）。
 
 ### 3.2 `lower-vir-to-vector`（VIRToVector）
 
@@ -167,6 +168,55 @@ P0 阻断（需要优先解决，才能谈“完善”）：
 - P2.1：为 VIR 的语义/类型/indices 约定补齐文档（在本报告或 `docs/` 中落地）
 - P2.2：增加端到端回归测试：覆盖 `-lower-linalg-to-vir -lower-vir-to-vector` 组合
 
+## 5.1 `linalg.generic` 当前支持情况与缺口（面向“尽可能覆盖 linalg”）
+
+### 当前“可跑通”的 `linalg.generic` 子集（以 E2E 用例为准）
+
+截至 2026-03-22，端到端（`linalg`→`vir`→`vector/llvm`→`mlir-runner`）已验证可工作的主要形态：
+
+- **纯 buffer 语义**：输入/输出为 `memref`，且 `hasPureBufferSemantics()` 为真。
+- **1D parallel 为主**：`linalg.generic` 的 loop 形态以 1D `parallel` 为主（VL 取最后一维），可以覆盖常见 pointwise/AXPY 类算子。
+- **elementwise body**：
+  - 支持 `arith.constant`（会被转换成 `vir.broadcast`）。
+  - 支持一组常见 `arith.*` 算术链：`addf/addi/subf/subi/mulf/muli/divf/negf`（在 `lower-vir-to-vector` 中显式支持）。
+- **投影置换（projected permutation）索引**：`lower-linalg-to-vir` 目前仅支持 projected permutation（否则会拒绝），并会引入 `memref.transpose/subview/expand_shape` 等 view ops（E2E pipeline 需要 `--expand-strided-metadata` 才能顺利进入 LLVM）。
+
+### 距离“全量覆盖 linalg 方言”的主要缺口
+
+下面这些缺口是“语义/通路层面”的，不是补几个 pattern 就能完全解决；其中部分已在 5.（缺口清单）中出现，这里按 `linalg.generic` / linalg 方言全覆盖视角再收敛一遍：
+
+- **Reduction 语义缺失（P0/P1）**：
+  - `lower-linalg-to-vir` 当前对 reduction 仅留 TODO；`vir` 本身也缺少 reduce op 语义与 lowering。
+  - 影响：`linalg.matmul` 之外的 sum/max/min 等 reduction 形态、softmax 等都会卡住。
+- **`linalg.index` 不支持（P1）**：需要将 induction/indexing 语义引入 VIR（类似 `vector.step`/`vector.create_mask`/`vector.broadcast` 的组合，或引入 VIR 自己的 “vid/stepvector” 抽象）。
+- **非 projected permutation indexing maps（gather/scatter）缺失（P1）**：
+  - 目前仅支持 projected permutation；更一般的 map 需要 `gather`/`scatter` 语义（对应 vector.transfer + mask 或者显式 gather/scatter op）。
+- **多维 `!vir.vec<...x?xT>` 的通用 lowering 语义不完整（P0/P1）**：
+  - `lower-vir-to-vector` 目前天然只“向量化最后一维”，对 leading dims 的遍历/展开需要在 `vir.set_vl` region 内显式生成外层循环或在 lowering 中展开。
+  - 这也是为什么目前 2D `linalg.generic` 只能作为失败复现（见 `tests/Conversion/Inputs/linalg-to-vir-to-vector-2d-f32.mlir`）。
+- **`arith.*` 覆盖仍不全（P1）**：
+  - 当前 `lower-vir-to-vector` 只覆盖了少量算术；缺少比较（`cmpf/cmpi`）、选择（`select`）、min/max、abs、位运算、类型转换（ext/trunc）、整数除法/取余等。
+  - 即便 `linalg.generic` body 是 elementwise，出现这些 op 仍会触发不支持路径。
+- **tensor 语义与 bufferization（P2）**：
+  - 若目标是覆盖上游更多 linalg pipeline（tensor 语义的 linalg-on-tensors），需要把 bufferization 作为前置或让 VIR 支持 tensor（当前走纯 memref/buffer）。
+
+## 5.2 VIR 与 MLIR `vector` 方言相比：代码生成通路的“不完善点”
+
+VIR 当前的 codegen 主通路是：`vir` →（`lower-vir-to-vector`）→ `vector` →（上游转换）→ LLVM。与上游 `vector` 方言的成熟通路相比，主要不完善点如下：
+
+- **算子集非常小**：VIR ops 目前只有 `set_vl/load/store/constant/broadcast/fma`，大量 `vector` 方言常见能力（shuffle、extract/insert、mask、reduce、transfer、warp-level 等）在 VIR 中没有等价表达。
+- **`vir.set_vl` 作为 region 容器的语义不完整**：
+  - `vir.set_vl` 在 IR 设计上允许返回值（results 是 variadic），但当前 lowering 主要面向“无返回值的 region”（LinalgToVIR 也只生成无结果的 set_vl）。
+  - 与 `vector` 方言在 SSA 上的组合能力相比，`set_vl` 返回值链路仍是空白。
+- **多维动态向量类型的 lowering 语义不清晰/不完整**：
+  - 上游 `vector<...>` 对多维向量有清晰的 elementwise 与 transfer 语义；VIR 的 `!vir.vec<...>` 目前更像“最后一维是 VL 的动态向量抽象”，但 leading dims 的含义在 codegen 路径中没有被系统处理。
+- **mask/predication 通路缺失**：
+  - 目前 tail 通过标量循环处理，而不是利用 `vector.maskedload/store` / vp 形式（这在性能与语义表达上都不如 `vector` 方言成熟）。
+- **scaling factor attribute 未真正进入 codegen 语义**：
+  - `!vir.vec` 有 scaling factor attr，但 lowering 侧对其语义支持非常有限（锚点类型选择还会显式跳过带 scalingFactor 的类型）。
+- **对 view-like memref ops 的依赖更“脆”**：
+  - `lower-linalg-to-vir` 引入 `memref.subview/transpose/expand_shape` 后，E2E pipeline 需要 `--expand-strided-metadata` 才能顺利到 LLVM；相比之下，上游 `vector.transfer_*` 的路径通常更直接。
+
 ## 6. 改进建议（可落地路线）
 
 ### 路线 A（推荐）：在 VIR 内表达 elementwise，并在 VIRToVector 中完整 lowering VIR
@@ -237,6 +287,17 @@ build/bin/buddy-opt examples/VIRDialect/vir-arith.mlir \
 - 追加了两个同 pipeline 的端到端用例（仍限定在 1D 形态）：
   - `tests/Conversion/linalg-to-vir-to-vector-1d-i32.mlir`：覆盖 `arith.addi`（整数向量）
   - `tests/Conversion/linalg-to-vir-to-vector-scalar-broadcast-f32.mlir`：覆盖标量常量在 linalg body 内参与计算（需要 `vir.broadcast`/广播路径）
+- 新增一个 `linalg.matmul` 端到端用例（2D 输出、沿 N 维向量化）：
+  - `tests/Conversion/linalg-matmul-to-vir-to-vector-f32.mlir`
+- 扩展 `linalg.matmul` 回归面：
+  - `tests/Conversion/linalg-matmul-to-vir-to-vector-tail-f32.mlir`：N=10，验证 vector-width=4 下 tail loop 功能正确
+  - `tests/Conversion/linalg-matmul-to-vir-to-vector-accumulate-f32.mlir`：C 预置为 1.0，验证累加语义（acc = load(C) 再做 fma）
+- 扩展 `linalg.generic` 回归面（覆盖更多算术链与类型）：
+  - `tests/Conversion/linalg-generic-to-vir-to-vector-arith-chain-f32.mlir`：覆盖 addf/mulf/subf/divf/negf
+  - `tests/Conversion/linalg-generic-to-vir-to-vector-arith-chain-i32.mlir`：覆盖 addi/muli/subi
+  - `tests/Conversion/linalg-generic-to-vir-to-vector-cmp-select-f32.mlir`：覆盖 cmpf +（向量）select（relu），并验证 tail loop
+  - `tests/Conversion/linalg-generic-to-vir-to-vector-minmax-f32.mlir`：覆盖 maximumf/minimumf（clamp）
+  - `tests/Conversion/linalg-generic-to-vir-to-vector-bitwise-shift-i32.mlir`：覆盖 andi/ori/xori + shli/shrui
 
 该用例的 RUN pipeline 关键点：
 
@@ -245,10 +306,28 @@ build/bin/buddy-opt examples/VIRDialect/vir-arith.mlir \
 后续建议（扩展回归面）：
 
 - 在 `tests/Conversion/linalg-to-vir.mlir` 中挑选更多形态（broadcast stride0、permutation 等），增加对应端到端执行用例（或拆分为多个 `*-to-vector.mlir` 文件），逐步覆盖 `LinalgToVIR` 的已支持路径与已知限制。
-- 多维（例如 `memref<4x?xf32>`）的端到端目前无法作为“通过型回归”落地：`lower-linalg-to-vir` 会产出 `!vir.vec<4x?xf32>`，但当前 `lower-vir-to-vector` 只向量化最后一维且缺少对 leading dims 的迭代/展开。已将一个 2D 复现样例放到 `tests/Conversion/Inputs/linalg-to-vir-to-vector-2d-f32.mlir` 作为后续修复的目标用例。
+- （2026-03-22 更新）2D `linalg.generic` 已解锁：通过补齐多维 `!vir.vec<...x?xT>` 的 lowering 语义（对 leading static dims 生成外层循环，并在 `vir.load/store` 空 indices 时使用 leading IVs + VL IV），新增并跑通 `tests/Conversion/linalg-to-vir-to-vector-2d-f32.mlir`。
+- `linalg.matmul` 当前通过专用 lowering 绕开了 `!vir.vec<4x?xf32>`（只生成 `!vir.vec<?xf32>` 并在 `vir.set_vl` region 内显式生成 M/K 方向的 `affine.for`），因此可先功能性支持 matmul，再逐步补齐通用多维 `vir.vec` 语义。
+- （2026-03-22 更新）Triton-RISCV 下沉得到的 linalg 级 matmul kernel 已能端到端跑通：`experiments/matmul_ir/2026-03-22/linalg_bufferized_no_vec_no_loops.mlir`（已补了 `main` 包装，M=32/N=64/K=16，A/B 全 1.0，输出首行应全为 16.0）。本机复现命令：
+
+```bash
+build/bin/buddy-opt experiments/matmul_ir/2026-03-22/linalg_bufferized_no_vec_no_loops.mlir \
+  -lower-linalg-to-vir -lower-vir-to-vector="vector-width=4" -cse \
+  -convert-vector-to-scf -expand-strided-metadata -lower-affine \
+  -convert-scf-to-cf -convert-cf-to-llvm -convert-vector-to-llvm \
+  -finalize-memref-to-llvm -convert-arith-to-llvm -convert-func-to-llvm \
+  -reconcile-unrealized-casts \
+| llvm/build/bin/mlir-runner -O0 -e main -entry-point-result=i32 \
+  -shared-libs=llvm/build/lib/libmlir_runner_utils.so,llvm/build/lib/libmlir_c_runner_utils.so
+```
 
 ## 8. Changelog（所有 VIR 相关工作在此追加）
 
 - 2026-03-21 | 初版调研：梳理 VIR 方言/Pass 现状，识别端到端三大 P0 阻断（arith.* lowering、vir.load 空 indices、!vir.vec 全静态语法冲突风险），并给出三条改进路线建议。
 - 2026-03-21 | 端到端打通（最小用例）与回归落地：增强 `lower-vir-to-vector` 以支持 `lower-linalg-to-vir` 产物（`arith.*`、`memref.*` view ops、`vir.load/store` 空 indices），新增 `tests/Conversion/linalg-to-vir-to-vector.mlir` 并用 `mlir-runner` 执行验证；补齐本机运行所需的 `libmlir_c_runner_utils` 构建说明。
 - 2026-03-21 | 扩展端到端回归集合：新增 `tests/Conversion/linalg-to-vir-to-vector-1d-i32.mlir` 与 `tests/Conversion/linalg-to-vir-to-vector-scalar-broadcast-f32.mlir`；补充一个 2D 失败复现到 `tests/Conversion/Inputs/linalg-to-vir-to-vector-2d-f32.mlir` 作为后续多维支持的目标用例。
+- 2026-03-22 | 支持 `linalg.matmul` 端到端：在 `lower-linalg-to-vir` 增加 `linalg.matmul` 专用 lowering（生成 `vir.set_vl` + `affine.for` + `vir.load/broadcast/fma/store` 的结构，只产出 1D `!vir.vec<?xf32>`），并新增 `tests/Conversion/linalg-matmul-to-vir-to-vector-f32.mlir` 用 `mlir-runner` 验证功能正确。
+- 2026-03-22 | 扩展端到端回归覆盖：新增 matmul tail/accumulate 用例（`tests/Conversion/linalg-matmul-to-vir-to-vector-tail-f32.mlir`、`tests/Conversion/linalg-matmul-to-vir-to-vector-accumulate-f32.mlir`），以及 `linalg.generic` 的更复杂算术链与 i32 覆盖（`tests/Conversion/linalg-generic-to-vir-to-vector-arith-chain-f32.mlir`、`tests/Conversion/linalg-generic-to-vir-to-vector-arith-chain-i32.mlir`），均通过 `mlir-runner` 验证。
+- 2026-03-22 | 补齐多维 `!vir.vec` lowering 语义：`lower-vir-to-vector` 支持对 `!vir.vec<k x ? x T>` 的 leading static dims 生成外层循环，并让 `vir.load/store` 的空 indices 使用这些 leading IVs；`lower-linalg-to-vir` 对输出 `vir.store` 改用空 indices 以触发该语义。新增并跑通 2D 端到端用例 `tests/Conversion/linalg-to-vir-to-vector-2d-f32.mlir`。
+- 2026-03-22 | 扩展 `arith.*` 端到端覆盖与补齐 select 语义：`lower-vir-to-vector` 新增对 cmp/select、min/max、位运算/移位、div/rem、常见 cast/convert 的直通 lowering；为规避本仓库 MLIR 版本对（向量）`arith.select` 的类型约束，引入 `vir.select` 并在 `lower-linalg-to-vir` 中对 `arith.select` 做专门转换，随后在 `lower-vir-to-vector` 中将其 lowering 为（向量路径）`llvm.select` /（tail 标量路径）`arith.select`。新增并跑通 3 个端到端回归：`tests/Conversion/linalg-generic-to-vir-to-vector-cmp-select-f32.mlir`、`tests/Conversion/linalg-generic-to-vir-to-vector-minmax-f32.mlir`、`tests/Conversion/linalg-generic-to-vir-to-vector-bitwise-shift-i32.mlir`。
+- 2026-03-22 | 打通 Triton kernel 级示例端到端：修复 `lower-linalg-to-vir` 在 `linalg.fill`/标量 yield 场景下的 `vir.store` 类型不匹配（yield 值为 scalar 时自动 `vir.broadcast` 到输出向量类型），并补充 `experiments/matmul_ir/2026-03-22/linalg_bufferized_no_vec_no_loops.mlir` 的 `main` 包装；使用 `-lower-linalg-to-vir -lower-vir-to-vector` 并注意 `--expand-strided-metadata` 需放在 `--lower-affine` 之前，已可用 `mlir-runner` 成功执行并打印首行全 16.0。

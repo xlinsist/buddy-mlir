@@ -1,17 +1,9 @@
-// NOTE: This is a reproduction for multi-dimensional linalg->vir->vector E2E.
-// It is currently NOT an active lit test (Inputs/ is excluded in tests/lit.cfg.py),
-// because the current VIR lowering only vectorizes the last dimension and does
-// not iterate leading dimensions for vir.vec<...> shapes emitted by LinalgToVIR.
-//
-// To try locally, run with build outputs (see vir-report.md section 7.2) and
-// inspect the result: only the first row gets updated.
-//
-// RUN (local):
-// buddy-opt %s -lower-linalg-to-vir -lower-vir-to-vector="vector-width=4" -cse \
-//   --convert-vector-to-scf --lower-affine --expand-strided-metadata --convert-scf-to-cf --convert-cf-to-llvm --convert-vector-to-llvm \
-//   --finalize-memref-to-llvm --convert-arith-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts \
-// | mlir-runner -O0 -e main -entry-point-result=i32 \
-//   -shared-libs=%mlir_runner_utils_dir/libmlir_runner_utils%shlibext,%mlir_runner_utils_dir/libmlir_c_runner_utils%shlibext
+// RUN: buddy-opt %s -lower-linalg-to-vir -lower-vir-to-vector="vector-width=4" -cse \
+// RUN:   --convert-vector-to-scf --lower-affine --expand-strided-metadata --convert-scf-to-cf --convert-cf-to-llvm --convert-vector-to-llvm \
+// RUN:   --finalize-memref-to-llvm --convert-arith-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts \
+// RUN: | mlir-runner -O0 -e main -entry-point-result=i32 \
+// RUN:   -shared-libs=%mlir_runner_utils_dir/libmlir_runner_utils%shlibext,%mlir_runner_utils_dir/libmlir_c_runner_utils%shlibext \
+// RUN: | FileCheck %s
 
 func.func private @printMemrefF32(memref<*xf32>) attributes { llvm.emit_c_interface }
 
@@ -49,8 +41,12 @@ func.func @main() -> i32 {
 
   %printed = memref.cast %C : memref<4x?xf32> to memref<*xf32>
   call @printMemrefF32(%printed) : (memref<*xf32>) -> ()
+  // CHECK: {{Unranked Memref base@ = 0x[0-9A-Fa-f]{1,} rank = 2 offset = 0 sizes = \[4, 8\] strides = \[8, 1\] data =}}
+  // CHECK{LITERAL}: [[0, 3, 6, 9, 12, 15, 18, 21],
+  // CHECK{LITERAL}: [30, 33, 36, 39, 42, 45, 48, 51],
+  // CHECK{LITERAL}: [60, 63, 66, 69, 72, 75, 78, 81],
+  // CHECK{LITERAL}: [90, 93, 96, 99, 102, 105, 108, 111]]
 
   %ret = arith.constant 0 : i32
   return %ret : i32
 }
-

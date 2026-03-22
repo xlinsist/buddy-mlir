@@ -237,6 +237,17 @@ static Operation *createGenericElementwiseVIR(Operation *op,
     vecOperands.push_back(ensureVec(opd));
   }
 
+  // arith.select requires scalar i1 condition in some MLIR versions. When the
+  // condition is vectorized to !vir.vec<?xi1>, represent it explicitly as
+  // vir.select and lower later.
+  if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+    Type resElemTy = sel.getType();
+    auto resTy = buddy::vir::DynamicVectorType::get(virShape, resElemTy);
+    auto created = rewriter.create<buddy::vir::SelectOp>(
+        loc, resTy, vecOperands[0], vecOperands[1], vecOperands[2]);
+    return created.getOperation();
+  }
+
   // Compute VIR vector result types matching original element types.
   SmallVector<Type> resultTypes;
   resultTypes.reserve(op->getNumResults());
@@ -284,6 +295,116 @@ static buddy::vir::SetVLOp createSetVLRegion(PatternRewriter &rewriter,
   Block &block = region.emplaceBlock();
   rewriter.setInsertionPointToStart(&block);
   return setVl;
+}
+
+static LogicalResult lowerMatmulToVIR(linalg::MatmulOp matmulOp,
+                                     PatternRewriter &rewriter) {
+  if (!matmulOp.hasPureBufferSemantics())
+    return rewriter.notifyMatchFailure(matmulOp,
+                                       "expected pure buffer semantics");
+
+  Location loc = matmulOp.getLoc();
+  Value a = matmulOp.getInputs()[0];
+  Value b = matmulOp.getInputs()[1];
+  Value c = matmulOp.getOutputs()[0];
+
+  auto aTy = dyn_cast<MemRefType>(a.getType());
+  auto bTy = dyn_cast<MemRefType>(b.getType());
+  auto cTy = dyn_cast<MemRefType>(c.getType());
+  if (!aTy || !bTy || !cTy)
+    return rewriter.notifyMatchFailure(matmulOp, "expected memref operands");
+  if (aTy.getRank() != 2 || bTy.getRank() != 2 || cTy.getRank() != 2)
+    return rewriter.notifyMatchFailure(matmulOp, "expected rank-2 memrefs");
+
+  Type elemTy = aTy.getElementType();
+  if (elemTy != bTy.getElementType() || elemTy != cTy.getElementType())
+    return rewriter.notifyMatchFailure(matmulOp, "element types must match");
+  if (!isa<FloatType>(elemTy))
+    return rewriter.notifyMatchFailure(matmulOp,
+                                       "only floating-point matmul supported");
+
+  // Vectorize along N (the last dimension of B/C).
+  Value n = rewriter.create<memref::DimOp>(loc, c, 1);
+
+  // Create vir.set_vl region to host vector code.
+  buddy::vir::SetVLOp setVl = createSetVLRegion(rewriter, loc, n);
+
+  // Constants used inside the region.
+  Value c0 = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+
+  // Determine M/K. Prefer static when available, otherwise take dim from memref.
+  Value mVal;
+  if (!ShapedType::isDynamic(cTy.getShape()[0])) {
+    mVal =
+        rewriter.create<arith::ConstantIndexOp>(loc, cTy.getShape()[0]);
+  } else {
+    mVal = rewriter.create<memref::DimOp>(loc, c, 0);
+  }
+
+  Value kVal;
+  if (!ShapedType::isDynamic(aTy.getShape()[1])) {
+    kVal =
+        rewriter.create<arith::ConstantIndexOp>(loc, aTy.getShape()[1]);
+  } else {
+    kVal = rewriter.create<memref::DimOp>(loc, a, 1);
+  }
+
+  auto vecTy = buddy::vir::DynamicVectorType::get({ShapedType::kDynamic}, elemTy);
+
+  auto loopM = rewriter.create<affine::AffineForOp>(
+      loc, ValueRange{c0}, rewriter.getDimIdentityMap(), ValueRange{mVal},
+      rewriter.getDimIdentityMap(), /*step=*/1,
+      /*iterArgs=*/std::nullopt,
+      [&](OpBuilder &bld, Location bodyLoc, Value i, ValueRange) {
+        OpBuilder &builder = bld;
+        // acc = load(C[i, 0:]) as a vector along N.
+        Value acc = builder
+                        .create<buddy::vir::LoadOp>(bodyLoc, vecTy, c,
+                                                    ValueRange{i, c0})
+                        .getResult();
+
+        auto loopK = builder.create<affine::AffineForOp>(
+            bodyLoc, ValueRange{c0}, rewriter.getDimIdentityMap(),
+            ValueRange{kVal}, rewriter.getDimIdentityMap(), /*step=*/1,
+            /*iterArgs=*/ValueRange{acc},
+            [&](OpBuilder &kb, Location kLoc, Value k, ValueRange iterArgs) {
+              OpBuilder &builderK = kb;
+              Value accIn = iterArgs[0];
+              // aScalar = A[i, k]
+              Value aScalar =
+                  builderK.create<memref::LoadOp>(kLoc, a, ValueRange{i, k});
+              // aVec = broadcast(aScalar)
+              Value aVec =
+                  builderK
+                      .create<buddy::vir::BroadcastOp>(kLoc, vecTy, aScalar)
+                      .getResult();
+              // bVec = load(B[k, 0:]) as a vector along N.
+              Value bVec =
+                  builderK
+                      .create<buddy::vir::LoadOp>(kLoc, vecTy, b,
+                                                  ValueRange{k, c0})
+                      .getResult();
+              // accOut = fma(aVec, bVec, accIn)
+              Value accOut =
+                  builderK
+                      .create<buddy::vir::FMAOp>(kLoc, vecTy, aVec, bVec, accIn)
+                      .getResult();
+              builderK.create<affine::AffineYieldOp>(kLoc, accOut);
+            });
+        Value finalAcc = loopK.getResult(0);
+
+        // store acc back to C[i, 0:].
+        builder.create<buddy::vir::StoreOp>(bodyLoc, finalAcc, c,
+                                            ValueRange{i, c0});
+        builder.create<affine::AffineYieldOp>(bodyLoc);
+      });
+  (void)loopM;
+
+  // Close the set_vl region.
+  rewriter.create<vector::YieldOp>(loc);
+
+  rewriter.replaceOp(matmulOp, setVl.getResults());
+  return success();
 }
 
 /// Expand & transpose source memrefs to the common shape, and map them into
@@ -409,21 +530,29 @@ static LogicalResult storeYieldValues(linalg::LinalgOp linalgOp,
   auto yield = cast<linalg::YieldOp>(linalgOp.getBlock()->getTerminator());
   for (auto [i, yv] : llvm::enumerate(yield.getOperands())) {
     Value mapped = vm.lookup(yv);
-    if (!mapped && valueMap.contains(yv)) {
-      Value scalar = valueMap.lookup(yv);
-      auto initOpd = linalgOp.getDpsInitOperand(i);
-      auto outElemTy =
-          cast<MemRefType>(initOpd->get().getType()).getElementType();
-      // Derive shape again to form the target vector type.
-      SmallVector<int64_t> virShape;
-      SmallVector<OpFoldResult> tmp;
-      if (failed(buildVIRVectorShape(linalgOp, virShape, tmp, rewriter))) {
-        return rewriter.notifyMatchFailure(linalgOp, "invalid vector shape");
+    auto initOpd = linalgOp.getDpsInitOperand(i);
+    auto outElemTy =
+        cast<MemRefType>(initOpd->get().getType()).getElementType();
+
+    // Derive shape again to form the target vector type.
+    SmallVector<int64_t> virShape;
+    SmallVector<OpFoldResult> tmp;
+    if (failed(buildVIRVectorShape(linalgOp, virShape, tmp, rewriter))) {
+      return rewriter.notifyMatchFailure(linalgOp, "invalid vector shape");
+    }
+    auto outVecTy = buddy::vir::DynamicVectorType::get(virShape, outElemTy);
+
+    // If the yield value is scalar (e.g., linalg.fill), broadcast it to the
+    // output vector type before storing.
+    if (mapped) {
+      if (!isa<buddy::vir::DynamicVectorType>(mapped.getType())) {
+        mapped =
+            rewriter.create<buddy::vir::BroadcastOp>(loc, outVecTy, mapped);
       }
-      auto outVecTy = buddy::vir::DynamicVectorType::get(virShape, outElemTy);
+    } else if (valueMap.contains(yv)) {
+      Value scalar = valueMap.lookup(yv);
       mapped = rewriter.create<buddy::vir::BroadcastOp>(loc, outVecTy, scalar);
     }
-    auto initOpd = linalgOp.getDpsInitOperand(i);
     auto indexingMap = linalgOp.getMatchingIndexingMap(initOpd);
     if (!indexingMap.isProjectedPermutation()) {
       // TODO: Support non-projected-permutation with scatter.
@@ -431,10 +560,10 @@ static LogicalResult storeYieldValues(linalg::LinalgOp linalgOp,
           linalgOp, "non-projected permutation outputs not supported yet");
     }
     Value base = memMap.lookup(initOpd->get());
-    SmallVector<Value> zeroIdx(linalgOp.getNumLoops());
-    for (int d = 0, e = linalgOp.getNumLoops(); d < e; ++d)
-      zeroIdx[d] = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-    rewriter.create<buddy::vir::StoreOp>(loc, mapped, base, zeroIdx);
+    // Use implicit indices for vir.store. The lowering to vector will interpret
+    // empty indices as using the leading-dim IVs (if any) and the VL IV.
+    SmallVector<Value> emptyIdx;
+    rewriter.create<buddy::vir::StoreOp>(loc, mapped, base, emptyIdx);
   }
   return success();
 }
@@ -514,6 +643,19 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
   }
 };
 
+struct LinalgMatmulToVIRPattern : public RewritePattern {
+  LinalgMatmulToVIRPattern(MLIRContext *ctx)
+      : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/2, ctx) {}
+
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rewriter) const override {
+    auto matmulOp = dyn_cast<linalg::MatmulOp>(op);
+    if (!matmulOp)
+      return rewriter.notifyMatchFailure(op, "expected linalg.matmul");
+    return lowerMatmulToVIR(matmulOp, rewriter);
+  }
+};
+
 class LinalgToVIRPass
     : public PassWrapper<LinalgToVIRPass, OperationPass<ModuleOp>> {
 public:
@@ -529,6 +671,7 @@ public:
   void runOnOperation() override {
     MLIRContext *ctx = &getContext();
     RewritePatternSet patterns(ctx);
+    patterns.add<LinalgMatmulToVIRPattern>(ctx);
     patterns.add<LinalgGenericToVIRPattern>(ctx);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       signalPassFailure();
