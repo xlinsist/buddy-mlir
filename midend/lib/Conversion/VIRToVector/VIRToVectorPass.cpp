@@ -321,20 +321,39 @@ private:
     for (Operation &innerOp : block->without_terminator()) {
       llvm::TypeSwitch<Operation *>(&innerOp)
           .Case<vir::LoadOp>([&](vir::LoadOp op) {
-            Value base = op.getBase();
-            // the lastest index is dynamic and global
-            Value lastIndex = op.getIndices().back();
-            Value baseOffset =
-                builder.create<arith::AddIOp>(loc, mainLoopIV, lastIndex);
-            auto sourceIndices = op.getIndices();
+            Value base = findValue(op.getBase());
             SmallVector<Value> destIndices{};
-            // collect indices for load op
-            for (size_t i = 0, e = sourceIndices.size() - 1; i < e; ++i) {
-              auto srcOp = sourceIndices[i];
-              Value destOp = findValue(srcOp);
-              destIndices.push_back(destOp);
+            auto sourceIndices = op.getIndices();
+
+            // Indices convention:
+            // - If indices are provided, treat the last index as the dynamic
+            //   "vectorized" dimension offset and add mainLoopIV.
+            // - If indices are empty, assume all leading indices are 0 and the
+            //   last index is implicitly 0 (i.e. base of the vectorized dim).
+            if (sourceIndices.empty()) {
+              auto memrefTy = dyn_cast<MemRefType>(base.getType());
+              if (!memrefTy || memrefTy.getRank() == 0) {
+                op.emitError("expected ranked memref base for implicit indices");
+                return;
+              }
+              int64_t rank = memrefTy.getRank();
+              for (int64_t i = 0; i < rank - 1; ++i) {
+                destIndices.push_back(
+                    builder.create<arith::ConstantIndexOp>(loc, 0));
+              }
+              destIndices.push_back(mainLoopIV);
+            } else {
+              // the last index is dynamic and global
+              Value lastIndex = sourceIndices.back();
+              Value baseOffset =
+                  builder.create<arith::AddIOp>(loc, mainLoopIV, lastIndex);
+              // collect indices for load op
+              for (size_t i = 0, e = sourceIndices.size() - 1; i < e; ++i) {
+                Value destOp = findValue(sourceIndices[i]);
+                destIndices.push_back(destOp);
+              }
+              destIndices.push_back(baseOffset);
             }
-            destIndices.push_back(baseOffset);
 
             if (isTailLoop) {
               auto memrefLoadOp =
@@ -352,20 +371,32 @@ private:
               op.emitError("value to store not found in symbol table");
               return;
             }
-            Value base = op.getBase();
-            // the lastest index is dynamic and global
-            Value lastIndex = op.getIndices().back();
-            Value baseOffset =
-                builder.create<arith::AddIOp>(loc, mainLoopIV, lastIndex);
-            auto sourceIndices = op.getIndices();
+            Value base = findValue(op.getBase());
             SmallVector<Value> destIndices{};
-            // collect indices for load op
-            for (size_t i = 0, e = sourceIndices.size() - 1; i < e; ++i) {
-              auto srcOp = sourceIndices[i];
-              Value destOp = findValue(srcOp);
-              destIndices.push_back(destOp);
+            auto sourceIndices = op.getIndices();
+            if (sourceIndices.empty()) {
+              auto memrefTy = dyn_cast<MemRefType>(base.getType());
+              if (!memrefTy || memrefTy.getRank() == 0) {
+                op.emitError("expected ranked memref base for implicit indices");
+                return;
+              }
+              int64_t rank = memrefTy.getRank();
+              for (int64_t i = 0; i < rank - 1; ++i) {
+                destIndices.push_back(
+                    builder.create<arith::ConstantIndexOp>(loc, 0));
+              }
+              destIndices.push_back(mainLoopIV);
+            } else {
+              Value lastIndex = sourceIndices.back();
+              Value baseOffset =
+                  builder.create<arith::AddIOp>(loc, mainLoopIV, lastIndex);
+              // collect indices for store op
+              for (size_t i = 0, e = sourceIndices.size() - 1; i < e; ++i) {
+                Value destOp = findValue(sourceIndices[i]);
+                destIndices.push_back(destOp);
+              }
+              destIndices.push_back(baseOffset);
             }
-            destIndices.push_back(baseOffset);
 
             if (isTailLoop) {
               builder.create<memref::StoreOp>(loc, valueToStore, base,
@@ -484,6 +515,65 @@ private:
             // parent operations (such as affine. for). We will ignore them
             // directly here.
           })
+          .Case<arith::ConstantOp>([&](arith::ConstantOp op) {
+            auto newConst =
+                builder.create<arith::ConstantOp>(loc, op.getValue());
+            virSymbolTable[op.getResult()] = newConst.getResult();
+          })
+          .Case<memref::DimOp>([&](memref::DimOp op) {
+            Value src = findValue(op.getSource());
+            Value idx = findValue(op.getIndex());
+            auto newDim = builder.create<memref::DimOp>(loc, src, idx);
+            virSymbolTable[op.getResult()] = newDim.getResult();
+          })
+          .Case<memref::TransposeOp>([&](memref::TransposeOp op) {
+            Value src = findValue(op.getIn());
+            auto newOp = builder.create<memref::TransposeOp>(
+                loc, op.getResult().getType(), src,
+                AffineMapAttr::get(op.getPermutation()));
+            virSymbolTable[op.getResult()] = newOp.getResult();
+          })
+          .Case<memref::ExpandShapeOp>([&](memref::ExpandShapeOp op) {
+            Value src = findValue(op.getSrc());
+            SmallVector<OpFoldResult> remappedOutputShape;
+            remappedOutputShape.reserve(op.getOutputShape().size());
+            for (OpFoldResult ofr : op.getOutputShape()) {
+              if (auto v = dyn_cast<Value>(ofr)) {
+                remappedOutputShape.push_back(findValue(v));
+              } else {
+                remappedOutputShape.push_back(cast<Attribute>(ofr));
+              }
+            }
+            auto newOp = builder.create<memref::ExpandShapeOp>(
+                loc, op.getResultType(), src, op.getReassociationIndices(),
+                remappedOutputShape);
+            virSymbolTable[op.getResult()] = newOp.getResult();
+          })
+          .Case<memref::SubViewOp>([&](memref::SubViewOp op) {
+            Value src = findValue(op.getSource());
+
+            auto remapMixed = [&](ArrayRef<OpFoldResult> in) {
+              SmallVector<OpFoldResult> out;
+              out.reserve(in.size());
+              for (OpFoldResult ofr : in) {
+                if (auto v = dyn_cast<Value>(ofr)) {
+                  out.push_back(findValue(v));
+                } else {
+                  out.push_back(cast<Attribute>(ofr));
+                }
+              }
+              return out;
+            };
+
+            SmallVector<OpFoldResult> offsets = remapMixed(op.getMixedOffsets());
+            SmallVector<OpFoldResult> sizes = remapMixed(op.getMixedSizes());
+            SmallVector<OpFoldResult> strides = remapMixed(op.getMixedStrides());
+
+            auto newOp = builder.create<memref::SubViewOp>(
+                loc, cast<MemRefType>(op.getResult().getType()), src, offsets,
+                sizes, strides);
+            virSymbolTable[op.getResult()] = newOp.getResult();
+          })
           .Case<memref::LoadOp>([&](memref::LoadOp op) {
             // This operation is scalar loading and should be copied as is, but
             // its operands may need to be remapped from the symbol table.
@@ -499,6 +589,53 @@ private:
 
             auto newLoadOp = builder.create<memref::LoadOp>(loc, base, indices);
             virSymbolTable[op.getResult()] = newLoadOp.getResult();
+          })
+          .Case<arith::AddFOp>([&](arith::AddFOp op) {
+            Value lhs = findValue(op.getLhs());
+            Value rhs = findValue(op.getRhs());
+            auto newOp = builder.create<arith::AddFOp>(loc, lhs, rhs);
+            virSymbolTable[op.getResult()] = newOp.getResult();
+          })
+          .Case<arith::AddIOp>([&](arith::AddIOp op) {
+            Value lhs = findValue(op.getLhs());
+            Value rhs = findValue(op.getRhs());
+            auto newOp = builder.create<arith::AddIOp>(loc, lhs, rhs);
+            virSymbolTable[op.getResult()] = newOp.getResult();
+          })
+          .Case<arith::SubFOp>([&](arith::SubFOp op) {
+            Value lhs = findValue(op.getLhs());
+            Value rhs = findValue(op.getRhs());
+            auto newOp = builder.create<arith::SubFOp>(loc, lhs, rhs);
+            virSymbolTable[op.getResult()] = newOp.getResult();
+          })
+          .Case<arith::SubIOp>([&](arith::SubIOp op) {
+            Value lhs = findValue(op.getLhs());
+            Value rhs = findValue(op.getRhs());
+            auto newOp = builder.create<arith::SubIOp>(loc, lhs, rhs);
+            virSymbolTable[op.getResult()] = newOp.getResult();
+          })
+          .Case<arith::MulFOp>([&](arith::MulFOp op) {
+            Value lhs = findValue(op.getLhs());
+            Value rhs = findValue(op.getRhs());
+            auto newOp = builder.create<arith::MulFOp>(loc, lhs, rhs);
+            virSymbolTable[op.getResult()] = newOp.getResult();
+          })
+          .Case<arith::MulIOp>([&](arith::MulIOp op) {
+            Value lhs = findValue(op.getLhs());
+            Value rhs = findValue(op.getRhs());
+            auto newOp = builder.create<arith::MulIOp>(loc, lhs, rhs);
+            virSymbolTable[op.getResult()] = newOp.getResult();
+          })
+          .Case<arith::DivFOp>([&](arith::DivFOp op) {
+            Value lhs = findValue(op.getLhs());
+            Value rhs = findValue(op.getRhs());
+            auto newOp = builder.create<arith::DivFOp>(loc, lhs, rhs);
+            virSymbolTable[op.getResult()] = newOp.getResult();
+          })
+          .Case<arith::NegFOp>([&](arith::NegFOp op) {
+            Value operand = findValue(op.getOperand());
+            auto newOp = builder.create<arith::NegFOp>(loc, operand);
+            virSymbolTable[op.getResult()] = newOp.getResult();
           })
           .Default([&](Operation *op) {
             emitWarning(loc, "Unsupported operation during lowering: " +

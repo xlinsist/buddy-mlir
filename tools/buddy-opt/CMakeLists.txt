@@ -43,8 +43,6 @@ target_link_libraries(buddy-opt
   BuddyAMETransforms
   MLIRGPUPasses
   BuddyGPUTransformOPs
-  MLIRTestTransforms
-  MLIRTestTransformDialect
   MLIRTransforms
   MLIRTransformUtils
   MatMulTransposeBVec
@@ -55,3 +53,11 @@ target_link_libraries(buddy-opt
   StaticizeMemRefLayoutPass
   EliminateMemRefCopyPass
   )
+
+# These targets are only available when MLIR is built with tests enabled.
+if (TARGET MLIRTestTransforms)
+  target_link_libraries(buddy-opt PRIVATE MLIRTestTransforms)
+endif()
+if (TARGET MLIRTestTransformDialect)
+  target_link_libraries(buddy-opt PRIVATE MLIRTestTransformDialect)
+endif()
