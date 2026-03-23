@@ -581,6 +581,28 @@ struct LinalgGenericToVIRPattern : public RewritePattern {
     if (!linalgOp.hasPureBufferSemantics()) {
       return rewriter.notifyMatchFailure(op, "expected pure buffer semantics");
     }
+    // Guardrail: current VIR lowering handles elementwise/matmul-like patterns.
+    // Reject reduction/index-based forms early to avoid partial rewrites.
+    for (auto itTy : linalgOp.getIteratorTypesArray()) {
+      if (linalg::isReductionIterator(itTy)) {
+        return rewriter.notifyMatchFailure(
+            linalgOp, "reduction iterators not supported in generic VIR lowering");
+      }
+    }
+    for (unsigned i = 0, e = linalgOp.getNumDpsInits(); i < e; ++i) {
+      OpOperand *init = linalgOp.getDpsInitOperand(i);
+      auto ty = dyn_cast<MemRefType>(init->get().getType());
+      if (ty && ty.getRank() == 0) {
+        return rewriter.notifyMatchFailure(
+            linalgOp, "rank-0 output memref not supported in generic VIR lowering");
+      }
+    }
+    for (Operation &inner : linalgOp.getBlock()->getOperations()) {
+      if (isa<linalg::IndexOp>(inner)) {
+        return rewriter.notifyMatchFailure(linalgOp,
+                                           "linalg.index not supported yet");
+      }
+    }
 
     // Compute VIR vector shape and VL value.
     SmallVector<int64_t> virShape;

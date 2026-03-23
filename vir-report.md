@@ -331,3 +331,31 @@ build/bin/buddy-opt experiments/matmul_ir/2026-03-22/linalg_bufferized_no_vec_no
 - 2026-03-22 | 补齐多维 `!vir.vec` lowering 语义：`lower-vir-to-vector` 支持对 `!vir.vec<k x ? x T>` 的 leading static dims 生成外层循环，并让 `vir.load/store` 的空 indices 使用这些 leading IVs；`lower-linalg-to-vir` 对输出 `vir.store` 改用空 indices 以触发该语义。新增并跑通 2D 端到端用例 `tests/Conversion/linalg-to-vir-to-vector-2d-f32.mlir`。
 - 2026-03-22 | 扩展 `arith.*` 端到端覆盖与补齐 select 语义：`lower-vir-to-vector` 新增对 cmp/select、min/max、位运算/移位、div/rem、常见 cast/convert 的直通 lowering；为规避本仓库 MLIR 版本对（向量）`arith.select` 的类型约束，引入 `vir.select` 并在 `lower-linalg-to-vir` 中对 `arith.select` 做专门转换，随后在 `lower-vir-to-vector` 中将其 lowering 为（向量路径）`llvm.select` /（tail 标量路径）`arith.select`。新增并跑通 3 个端到端回归：`tests/Conversion/linalg-generic-to-vir-to-vector-cmp-select-f32.mlir`、`tests/Conversion/linalg-generic-to-vir-to-vector-minmax-f32.mlir`、`tests/Conversion/linalg-generic-to-vir-to-vector-bitwise-shift-i32.mlir`。
 - 2026-03-22 | 打通 Triton kernel 级示例端到端：修复 `lower-linalg-to-vir` 在 `linalg.fill`/标量 yield 场景下的 `vir.store` 类型不匹配（yield 值为 scalar 时自动 `vir.broadcast` 到输出向量类型），并补充 `experiments/matmul_ir/2026-03-22/linalg_bufferized_no_vec_no_loops.mlir` 的 `main` 包装；使用 `-lower-linalg-to-vir -lower-vir-to-vector` 并注意 `--expand-strided-metadata` 需放在 `--lower-affine` 之前，已可用 `mlir-runner` 成功执行并打印首行全 16.0。
+- 2026-03-22 | 新增三组实验样例可运行性分析：`experiments/vecadd/linalg_bufferized_no_vec_no_loops_main.mlir` 可直接走 `-lower-linalg-to-vir -lower-vir-to-vector` 跑通；`experiments/softmax/...` 与 `experiments/layernorm/...` 由于当前 VIR 路径仍不覆盖 reduction / `linalg.index` / `math.*` / 部分 cast 组合，直接链路不稳定。已验证“可运行修复方案”是先 `--convert-linalg-to-loops`，再串联 `-lower-linalg-to-vir -lower-vir-to-vector`（两者作为 no-op 兼容经过），并加 `--convert-math-to-llvm`；三者均可由 `mlir-runner` 成功返回 0。
+- 2026-03-22 | 稳定性修复：在 `LinalgGenericToVIRPattern` 增加前置 guard（拒绝 reduction iterators、rank-0 output、`linalg.index`）以避免不支持形态发生“部分改写后崩溃”的路径，问题形态改为早期 `matchFailure`。
+
+## 9. 实验样例状态（2026-03-22）
+
+- `experiments/vecadd/linalg_bufferized_no_vec_no_loops_main.mlir`
+  - 直接链路：✅ 可运行（`-lower-linalg-to-vir -lower-vir-to-vector`）
+- `experiments/softmax/linalg_bufferized_no_vec_no_loops_main.mlir`
+  - 直接链路：❌ 当前 VIR 通路未覆盖 `linalg.reduce` + `math.exp`
+  - 修复后链路：✅ 可运行（先 `--convert-linalg-to-loops`）
+- `experiments/layernorm/linalg_bufferized_no_vec_no_loops_main.mlir`
+  - 直接链路：❌ 当前 VIR 通路未覆盖 `linalg.index`/reduction/部分 `extf` 组合
+  - 修复后链路：✅ 可运行（先 `--convert-linalg-to-loops`）
+
+统一可运行命令（适用于上述 3 个 `_main.mlir`）：
+
+```bash
+build/bin/buddy-opt <file>.mlir \
+  --convert-linalg-to-loops \
+  -lower-linalg-to-vir -lower-vir-to-vector="vector-width=4" -cse \
+  --convert-vector-to-scf --expand-strided-metadata --lower-affine \
+  --convert-math-to-llvm --convert-scf-to-cf --convert-cf-to-llvm \
+  --convert-vector-to-llvm --finalize-memref-to-llvm \
+  --convert-arith-to-llvm --convert-func-to-llvm \
+  --reconcile-unrealized-casts \
+| llvm/build/bin/mlir-runner -O0 -e main -entry-point-result=i32 \
+  -shared-libs=llvm/build/lib/libmlir_runner_utils.so,llvm/build/lib/libmlir_c_runner_utils.so
+```
