@@ -5,7 +5,7 @@
 #loc6 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":51:42)
 #loc7 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":49:27)
 #loc9 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":51:20)
-#loc11 = loc("/tmp/tmp0opcsgn_/tt.mlir":32:68)
+#loc11 = loc("/tmp/tmp7h_o_yqe/tt.mlir":32:68)
 #loc13 = loc("/tmp/triton-venv/lib/python3.12/site-packages/triton/language/standard.py":291:36)
 #loc14 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":53:18)
 #loc16 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":59:35)
@@ -16,7 +16,7 @@
 #loc22 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":58:59)
 #loc23 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":59:41)
 #loc24 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":60:20)
-#loc26 = loc("/tmp/tmp0opcsgn_/tt.mlir":50:67)
+#loc26 = loc("/tmp/tmp7h_o_yqe/tt.mlir":50:67)
 #loc28 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":61:17)
 #loc35 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":73:29)
 #loc38 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":70:20)
@@ -106,7 +106,7 @@ module {
         linalg.yield %31 : f32 loc(#loc58)
       } -> tensor<512xf32> loc(#loc58)
       %30 = linalg.generic {indexing_maps = [#map, #map, #map], iterator_types = ["parallel"]} ins(%arg16, %29 : tensor<512xf32>, tensor<512xf32>) outs(%arg16 : tensor<512xf32>) {
-      ^bb0(%in: f32 loc("/tmp/tmp0opcsgn_/tt.mlir":32:68), %in_8: f32 loc("a"(#loc2)), %out: f32 loc("/tmp/tmp0opcsgn_/tt.mlir":32:68)):
+      ^bb0(%in: f32 loc("/tmp/tmp7h_o_yqe/tt.mlir":32:68), %in_8: f32 loc("a"(#loc2)), %out: f32 loc("/tmp/tmp7h_o_yqe/tt.mlir":32:68)):
         %31 = arith.addf %in, %in_8 : f32 loc(#loc66)
         linalg.yield %31 : f32 loc(#loc66)
       } -> tensor<512xf32> loc(#loc66)
@@ -174,7 +174,7 @@ module {
         linalg.yield %38 : f32 loc(#loc77)
       } -> tensor<512xf32> loc(#loc77)
       %37 = linalg.generic {indexing_maps = [#map, #map, #map], iterator_types = ["parallel"]} ins(%arg16, %36 : tensor<512xf32>, tensor<512xf32>) outs(%arg16 : tensor<512xf32>) {
-      ^bb0(%in: f32 loc("/tmp/tmp0opcsgn_/tt.mlir":50:67), %in_8: f32 loc("_var"(#loc24)), %out: f32 loc("/tmp/tmp0opcsgn_/tt.mlir":50:67)):
+      ^bb0(%in: f32 loc("/tmp/tmp7h_o_yqe/tt.mlir":50:67), %in_8: f32 loc("_var"(#loc24)), %out: f32 loc("/tmp/tmp7h_o_yqe/tt.mlir":50:67)):
         %38 = arith.addf %in, %in_8 : f32 loc(#loc78)
         linalg.yield %38 : f32 loc(#loc78)
       } -> tensor<512xf32> loc(#loc78)

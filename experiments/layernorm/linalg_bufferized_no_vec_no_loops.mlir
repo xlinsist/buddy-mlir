@@ -218,5 +218,30 @@ module {
     }
     return
   }
+  func.func @main() -> i32 {
+    %c0_i32 = arith.constant 0 : i32
+    %c512_i32 = arith.constant 512 : i32
+    %cst = arith.constant 9.99999974E-6 : f32
+    %alloc = memref.alloc() : memref<512xf16>
+    %alloc_0 = memref.alloc() : memref<512xf16>
+    %alloc_1 = memref.alloc() : memref<512xf16>
+    %alloc_2 = memref.alloc() : memref<512xf16>
+    %alloc_3 = memref.alloc() : memref<1xf32>
+    %alloc_4 = memref.alloc() : memref<1xf32>
+    %cast = memref.cast %alloc : memref<512xf16> to memref<*xf16>
+    %cast_5 = memref.cast %alloc_0 : memref<512xf16> to memref<*xf16>
+    %cast_6 = memref.cast %alloc_1 : memref<512xf16> to memref<*xf16>
+    %cast_7 = memref.cast %alloc_2 : memref<512xf16> to memref<*xf16>
+    %cast_8 = memref.cast %alloc_3 : memref<1xf32> to memref<*xf32>
+    %cast_9 = memref.cast %alloc_4 : memref<1xf32> to memref<*xf32>
+    call @_layer_norm_fwd_fused(%cast, %cast_5, %cast_6, %cast_7, %cast_8, %cast_9, %c512_i32, %c512_i32, %cst, %c0_i32, %c0_i32, %c0_i32, %c0_i32, %c0_i32, %c0_i32) : (memref<*xf16>, memref<*xf16>, memref<*xf16>, memref<*xf16>, memref<*xf32>, memref<*xf32>, i32, i32, f32, i32, i32, i32, i32, i32, i32) -> ()
+    memref.dealloc %alloc : memref<512xf16>
+    memref.dealloc %alloc_0 : memref<512xf16>
+    memref.dealloc %alloc_1 : memref<512xf16>
+    memref.dealloc %alloc_2 : memref<512xf16>
+    memref.dealloc %alloc_3 : memref<1xf32>
+    memref.dealloc %alloc_4 : memref<1xf32>
+    return %c0_i32 : i32
+  }
 }
 

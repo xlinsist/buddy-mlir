@@ -31,5 +31,20 @@ module {
     memref.copy %subview_6, %subview_7 : memref<?xf32, strided<[1]>> to memref<?xf32, strided<[1], offset: ?>>
     return
   }
+  func.func @main() -> i32 {
+    %c0_i32 = arith.constant 0 : i32
+    %c1024_i32 = arith.constant 1024 : i32
+    %alloc = memref.alloc() : memref<1024xf32>
+    %alloc_0 = memref.alloc() : memref<1024xf32>
+    %alloc_1 = memref.alloc() : memref<1024xf32>
+    %cast = memref.cast %alloc : memref<1024xf32> to memref<*xf32>
+    %cast_2 = memref.cast %alloc_0 : memref<1024xf32> to memref<*xf32>
+    %cast_3 = memref.cast %alloc_1 : memref<1024xf32> to memref<*xf32>
+    call @add_kernel(%cast, %cast_2, %cast_3, %c1024_i32, %c0_i32, %c0_i32, %c0_i32, %c0_i32, %c0_i32, %c0_i32) : (memref<*xf32>, memref<*xf32>, memref<*xf32>, i32, i32, i32, i32, i32, i32, i32) -> ()
+    memref.dealloc %alloc : memref<1024xf32>
+    memref.dealloc %alloc_0 : memref<1024xf32>
+    memref.dealloc %alloc_1 : memref<1024xf32>
+    return %c0_i32 : i32
+  }
 }
 

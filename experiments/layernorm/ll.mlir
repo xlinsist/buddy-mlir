@@ -19,7 +19,7 @@
 #loc23 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":60:16)
 #loc24 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":61:17)
 #loc31 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":73:29)
-#loc33 = loc("/tmp/tmpltf__xuq/ttshared.mlir":201:13)
+#loc33 = loc("/tmp/tmptimwf4th/ttshared.mlir":201:13)
 #loc39 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":72:20)
 #loc40 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":72:55)
 #loc41 = loc("/home/zxl/ruyi/triton-riscv/python/examples/test_layernorm.py":73:21)
@@ -834,7 +834,7 @@ module {
     llvm.br ^bb65(%620 : i64) loc(#loc81)
   ^bb67:  // pred: ^bb65
     llvm.br ^bb68(%18 : i32) loc(#loc32)
-  ^bb68(%621: i32 loc("/tmp/tmpltf__xuq/ttshared.mlir":201:13)):  // 2 preds: ^bb67, ^bb98
+  ^bb68(%621: i32 loc("/tmp/tmptimwf4th/ttshared.mlir":201:13)):  // 2 preds: ^bb67, ^bb98
     %622 = llvm.icmp "slt" %621, %arg13 : i32 loc(#loc32)
     llvm.cond_br %622, ^bb69, ^bb99 loc(#loc32)
   ^bb69:  // pred: ^bb68

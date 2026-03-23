@@ -61,5 +61,17 @@ module {
     memref.copy %subview_6, %subview_7 : memref<?xf32, strided<[1]>> to memref<?xf32, strided<[1], offset: ?>>
     return
   }
+  func.func @main() -> i32 {
+    %c0_i32 = arith.constant 0 : i32
+    %c256_i32 = arith.constant 256 : i32
+    %alloc = memref.alloc() : memref<256xf32>
+    %alloc_0 = memref.alloc() : memref<256xf32>
+    %cast = memref.cast %alloc : memref<256xf32> to memref<*xf32>
+    %cast_1 = memref.cast %alloc_0 : memref<256xf32> to memref<*xf32>
+    call @softmax_kernel(%cast, %cast_1, %c256_i32, %c256_i32, %c256_i32, %c0_i32, %c0_i32, %c0_i32, %c0_i32, %c0_i32, %c0_i32) : (memref<*xf32>, memref<*xf32>, i32, i32, i32, i32, i32, i32, i32, i32, i32) -> ()
+    memref.dealloc %alloc : memref<256xf32>
+    memref.dealloc %alloc_0 : memref<256xf32>
+    return %c0_i32 : i32
+  }
 }
 

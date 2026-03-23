@@ -331,17 +331,17 @@ build/bin/buddy-opt experiments/matmul_ir/2026-03-22/linalg_bufferized_no_vec_no
 - 2026-03-22 | 补齐多维 `!vir.vec` lowering 语义：`lower-vir-to-vector` 支持对 `!vir.vec<k x ? x T>` 的 leading static dims 生成外层循环，并让 `vir.load/store` 的空 indices 使用这些 leading IVs；`lower-linalg-to-vir` 对输出 `vir.store` 改用空 indices 以触发该语义。新增并跑通 2D 端到端用例 `tests/Conversion/linalg-to-vir-to-vector-2d-f32.mlir`。
 - 2026-03-22 | 扩展 `arith.*` 端到端覆盖与补齐 select 语义：`lower-vir-to-vector` 新增对 cmp/select、min/max、位运算/移位、div/rem、常见 cast/convert 的直通 lowering；为规避本仓库 MLIR 版本对（向量）`arith.select` 的类型约束，引入 `vir.select` 并在 `lower-linalg-to-vir` 中对 `arith.select` 做专门转换，随后在 `lower-vir-to-vector` 中将其 lowering 为（向量路径）`llvm.select` /（tail 标量路径）`arith.select`。新增并跑通 3 个端到端回归：`tests/Conversion/linalg-generic-to-vir-to-vector-cmp-select-f32.mlir`、`tests/Conversion/linalg-generic-to-vir-to-vector-minmax-f32.mlir`、`tests/Conversion/linalg-generic-to-vir-to-vector-bitwise-shift-i32.mlir`。
 - 2026-03-22 | 打通 Triton kernel 级示例端到端：修复 `lower-linalg-to-vir` 在 `linalg.fill`/标量 yield 场景下的 `vir.store` 类型不匹配（yield 值为 scalar 时自动 `vir.broadcast` 到输出向量类型），并补充 `experiments/matmul_ir/2026-03-22/linalg_bufferized_no_vec_no_loops.mlir` 的 `main` 包装；使用 `-lower-linalg-to-vir -lower-vir-to-vector` 并注意 `--expand-strided-metadata` 需放在 `--lower-affine` 之前，已可用 `mlir-runner` 成功执行并打印首行全 16.0。
-- 2026-03-22 | 新增三组实验样例可运行性分析：`experiments/vecadd/linalg_bufferized_no_vec_no_loops_main.mlir` 可直接走 `-lower-linalg-to-vir -lower-vir-to-vector` 跑通；`experiments/softmax/...` 与 `experiments/layernorm/...` 由于当前 VIR 路径仍不覆盖 reduction / `linalg.index` / `math.*` / 部分 cast 组合，直接链路不稳定。已验证“可运行修复方案”是先 `--convert-linalg-to-loops`，再串联 `-lower-linalg-to-vir -lower-vir-to-vector`（两者作为 no-op 兼容经过），并加 `--convert-math-to-llvm`；三者均可由 `mlir-runner` 成功返回 0。
+- 2026-03-22 | 新增三组实验样例可运行性分析：`experiments/vecadd/linalg_bufferized_no_vec_no_loops.mlir` 可直接走 `-lower-linalg-to-vir -lower-vir-to-vector` 跑通；`experiments/softmax/...` 与 `experiments/layernorm/...` 由于当前 VIR 路径仍不覆盖 reduction / `linalg.index` / `math.*` / 部分 cast 组合，直接链路不稳定。已验证“可运行修复方案”是先 `--convert-linalg-to-loops`，再串联 `-lower-linalg-to-vir -lower-vir-to-vector`（两者作为 no-op 兼容经过），并加 `--convert-math-to-llvm`；三者均可由 `mlir-runner` 成功返回 0。
 - 2026-03-22 | 稳定性修复：在 `LinalgGenericToVIRPattern` 增加前置 guard（拒绝 reduction iterators、rank-0 output、`linalg.index`）以避免不支持形态发生“部分改写后崩溃”的路径，问题形态改为早期 `matchFailure`。
 
 ## 9. 实验样例状态（2026-03-22）
 
-- `experiments/vecadd/linalg_bufferized_no_vec_no_loops_main.mlir`
+- `experiments/vecadd/linalg_bufferized_no_vec_no_loops.mlir`
   - 直接链路：✅ 可运行（`-lower-linalg-to-vir -lower-vir-to-vector`）
-- `experiments/softmax/linalg_bufferized_no_vec_no_loops_main.mlir`
+- `experiments/softmax/linalg_bufferized_no_vec_no_loops.mlir`
   - 直接链路：❌ 当前 VIR 通路未覆盖 `linalg.reduce` + `math.exp`
   - 修复后链路：✅ 可运行（先 `--convert-linalg-to-loops`）
-- `experiments/layernorm/linalg_bufferized_no_vec_no_loops_main.mlir`
+- `experiments/layernorm/linalg_bufferized_no_vec_no_loops.mlir`
   - 直接链路：❌ 当前 VIR 通路未覆盖 `linalg.index`/reduction/部分 `extf` 组合
   - 修复后链路：✅ 可运行（先 `--convert-linalg-to-loops`）
 
@@ -359,3 +359,128 @@ build/bin/buddy-opt <file>.mlir \
 | llvm/build/bin/mlir-runner -O0 -e main -entry-point-result=i32 \
   -shared-libs=llvm/build/lib/libmlir_runner_utils.so,llvm/build/lib/libmlir_c_runner_utils.so
 ```
+
+## 10. v2 迁移与本轮更新（2026-03-23）
+
+### 10.1 记录迁移
+
+- 从本轮起，VIR 相关调研与实现记录统一写入 `vir-report-v2.md`。
+- `vir-report.md` 历史内容已迁移为本文件初始基线，后续以本文件为准持续更新。
+
+### 10.2 `linalg.reduce`（Softmax MVP）当前实现
+
+- 在 `lower-linalg-to-vir` 新增了 `LinalgReduceToVIRPattern`，先打通 Softmax 所需最小子集：
+  - 形态：单输入 + 单输出、`dimensions=[0]`、输入 rank-1 `memref<*xf32>`、输出 rank-0 `memref<f32>`
+  - combiner：`arith.addf` 或 `arith.maxnumf`
+  - lowering：直接改写为标量 `scf.for` 归约（`memref.load` + `scf.iter_args` + `memref.store`），不新增 `vir.reduce` op
+- 新增了 `LinalgGenericToVIRPattern` 的前置可支持性检查，避免不支持 op（如 `math.exp`/`linalg.index`）发生“部分改写后崩溃”。
+
+### 10.3 回归与验证
+
+- 新增 conversion 回归：
+  - `tests/Conversion/linalg-reduce-to-vir-scalar-addf-f32.mlir`
+  - `tests/Conversion/linalg-reduce-to-vir-scalar-maxnumf-f32.mlir`
+  - 两者均通过 `buddy-opt -lower-linalg-to-vir | FileCheck`
+- 实验文件验证结论：
+  - `experiments/vecadd/linalg_bufferized_no_vec_no_loops.mlir`：可运行
+  - `experiments/softmax/linalg_bufferized_no_vec_no_loops.mlir`：可运行（使用统一可运行 pipeline）
+  - `experiments/layernorm/linalg_bufferized_no_vec_no_loops.mlir`：可运行（使用统一可运行 pipeline）
+- 统一可运行 pipeline（3 个实验均已实测返回 0）：
+
+```bash
+build/bin/buddy-opt <file>.mlir \
+  --convert-linalg-to-loops \
+  -lower-linalg-to-vir -lower-vir-to-vector="vector-width=4" -cse \
+  --convert-vector-to-scf --expand-strided-metadata --lower-affine \
+  --convert-math-to-llvm --convert-scf-to-cf --convert-cf-to-llvm \
+  --convert-vector-to-llvm --finalize-memref-to-llvm \
+  --convert-arith-to-llvm --convert-func-to-llvm \
+  --reconcile-unrealized-casts \
+| llvm/build/bin/mlir-runner -O0 -e main -entry-point-result=i32 \
+  -shared-libs=llvm/build/lib/libmlir_runner_utils.so,llvm/build/lib/libmlir_c_runner_utils.so
+```
+
+### 10.4 下一步（聚焦 Softmax 真·VIR 链路）
+
+- 当前 Softmax 仍有 `math.exp` 所在 `linalg.generic` 未走 VIR（MVP 阶段由 `--convert-linalg-to-loops` 吃掉）。
+- 下一步建议优先补齐：
+  - `math.exp`（至少 f32）在 VIR 路径中的表达与 lowering
+  - 之后再把 softmax pipeline 中的 `--convert-linalg-to-loops` 去掉，实现完整 `linalg -> vir -> vector/llvm -> runner` 闭环。
+
+### 10.5 继续推进：Softmax 真·VIR 链路（2026-03-23）
+
+- 已补齐 `math.exp` 在 `linalg.generic` 的 VIR 路径支持：
+  - `lower-linalg-to-vir` 的 generic preflight 现在允许 `math.exp`。
+  - `lower-vir-to-vector` 新增 `math.exp` 降低（动态向量类型映射到 `vector<...>`/标量后创建 `math.exp`）。
+- 新增端到端回归：
+  - `tests/Conversion/linalg-generic-to-vir-to-vector-math-exp-f32.mlir`
+  - 覆盖 `linalg.generic(math.exp)` -> `vir` -> `vector/llvm` -> `mlir-runner`
+  - pipeline 中加入 `--convert-math-to-llvm`，用例已通过。
+- Softmax 现状更新：
+  - `experiments/softmax/linalg_bufferized_no_vec_no_loops.mlir` 现已可在**不加 `--convert-linalg-to-loops`** 的情况下跑通（保留 `--convert-math-to-llvm`）。
+  - 这意味着 softmax 的 `linalg.reduce` + `math.exp` 主链路已进入 VIR 路径。
+
+### 10.6 继续推进：i1 掩码路径与 LayerNorm 现状（2026-03-23）
+
+- 补齐了同一 `vir.set_vl` region 内“混合元素类型” lowering 语义：
+  - `vir.load` / `vir.constant` / `vir.broadcast` 不再统一使用单一 `targetVectorType`，而是按各自 `!vir.vec<...xT>` 的元素类型派生具体 `vector<...xT>`。
+  - 解决了 `i1` 掩码与 `f32` 数据混用时的类型错配（此前会出现从 `memref<f32>` 读到 `vector<...xi1>` 的错误路径）。
+- 新增端到端回归：
+  - `tests/Conversion/linalg-to-vir-to-vector-mask-select-f32.mlir`
+  - 覆盖 `linalg.generic(cmpi -> memref<...xi1>)` + `linalg.generic(select)` 的掩码路径，已通过 `mlir-runner`。
+- LayerNorm 现状：
+  - `experiments/layernorm/linalg_bufferized_no_vec_no_loops.mlir` 在“不加 `--convert-linalg-to-loops`”链路下仍未完全打通；主要剩余阻断是 `linalg.index` 相关 generic 未进入 VIR 路径（输出中残留 `linalg.generic/linalg.index`）。
+  - 使用统一 fallback pipeline（含 `--convert-linalg-to-loops`）可稳定运行。
+
+### 10.7 继续推进：`linalg.index`/cast generic fallback 打通（2026-03-23）
+
+- 在 `lower-linalg-to-vir` 的 `LinalgGenericToVIRPattern` 前置检查中，修复了 cast 语义识别路径：
+  - 对 `isScalarCastOp` 命中的 body op 直接 `continue`，避免被后续“unsupported generic inner op”误判拦截。
+- 新增并验证 index fallback 回归：
+  - `tests/Conversion/linalg-index-generic-to-scf-fallback.mlir`
+  - `buddy-opt -lower-linalg-to-vir | FileCheck` 通过。
+- 结合已有的 `lowerIndexOnlyGenericToScalarLoop` / `lowerSimpleCastGenericToScalarLoop`，当前三组实验在**不加 `--convert-linalg-to-loops`** 的 direct VIR 链路均可运行返回 0：
+  - `experiments/vecadd/linalg_bufferized_no_vec_no_loops.mlir`
+  - `experiments/softmax/linalg_bufferized_no_vec_no_loops.mlir`
+  - `experiments/layernorm/linalg_bufferized_no_vec_no_loops.mlir`
+- 验证命令（统一）：
+
+```bash
+build/bin/buddy-opt <file>.mlir \
+  -lower-linalg-to-vir -lower-vir-to-vector="vector-width=4" -cse \
+  --convert-vector-to-scf --expand-strided-metadata --lower-affine \
+  --convert-math-to-llvm --convert-scf-to-cf --convert-cf-to-llvm \
+  --convert-vector-to-llvm --finalize-memref-to-llvm \
+  --convert-arith-to-llvm --convert-func-to-llvm \
+  --reconcile-unrealized-casts \
+| llvm/build/bin/mlir-runner -O0 -e main -entry-point-result=i32 \
+  -shared-libs=llvm/build/lib/libmlir_runner_utils.so,llvm/build/lib/libmlir_c_runner_utils.so
+```
+
+### 10.8 继续推进：fp16/fp32 cast 语义现状与回归加固（2026-03-23）
+
+- 对 `linalg.generic` 中 `arith.extf/truncf` 做了 direct VIR 路径尝试，结论是当前 MLIR 约束下仍不成立：
+  - 失败形态：`arith.extf/truncf` 不能直接作用在 `!vir.vec<...>`（报 cast incompatible）。
+  - 因此 `extf/truncf` 仍需走现有 `lowerSimpleCastGenericToScalarLoop` fallback（`linalg.generic` -> `scf.for` 标量循环）保证功能正确。
+- 为防回归，新增两条 conversion 回归（均已通过）：
+  - `tests/Conversion/linalg-generic-cast-to-scf-fallback-extf-f16-f32.mlir`
+  - `tests/Conversion/linalg-generic-cast-to-scf-fallback-truncf-f32-f16.mlir`
+  - 覆盖 `f16->f32` 与 `f32->f16` 的 cast generic 在 `-lower-linalg-to-vir` 下稳定走 fallback。
+- 兼容性复验：
+  - `experiments/vecadd/linalg_bufferized_no_vec_no_loops.mlir`：direct VIR 链路返回 0
+  - `experiments/softmax/linalg_bufferized_no_vec_no_loops.mlir`：direct VIR 链路返回 0
+  - `experiments/layernorm/linalg_bufferized_no_vec_no_loops.mlir`：direct VIR 链路返回 0
+
+## 11. Changelog（v2 续写）
+
+- 2026-03-23 | 报告迁移：从 `vir-report.md` 迁移到 `vir-report-v2.md`，后续仅维护 v2。
+- 2026-03-23 | `linalg.reduce` MVP：在 `lower-linalg-to-vir` 增加 `LinalgReduceToVIRPattern`，支持 1D f32 + rank-0 输出 + `addf/maxnumf`，lower 到标量 `scf.for` 归约。
+- 2026-03-23 | 稳定性增强：`LinalgGenericToVIRPattern` 增加前置可支持性检查，避免不支持 body op 的部分改写导致崩溃。
+- 2026-03-23 | 回归新增：`tests/Conversion/linalg-reduce-to-vir-scalar-addf-f32.mlir`、`tests/Conversion/linalg-reduce-to-vir-scalar-maxnumf-f32.mlir`。
+- 2026-03-23 | 实验验证：`vecadd/softmax/layernorm` 三个 `_main.mlir` 通过统一 pipeline（含 `--convert-linalg-to-loops`）均可由 `mlir-runner` 返回 0。
+- 2026-03-23 | Softmax 继续打通：支持 `math.exp` 经由 `linalg.generic -> vir -> vector` 降低，新增 `tests/Conversion/linalg-generic-to-vir-to-vector-math-exp-f32.mlir` 并通过；`experiments/softmax/linalg_bufferized_no_vec_no_loops.mlir` 在不使用 `--convert-linalg-to-loops` 的链路下（含 `--convert-math-to-llvm`）可成功运行。
+- 2026-03-23 | 掩码类型路径修复：`lower-vir-to-vector` 对 `vir.load/constant/broadcast` 改为按各 `!vir.vec` 结果类型派生 vector 类型，修复 `i1` mask 与 `f32` 混合 lowering 的类型错配；新增并跑通 `tests/Conversion/linalg-to-vir-to-vector-mask-select-f32.mlir`。
+- 2026-03-23 | LayerNorm 直接 VIR 链路状态更新：当前主要剩余阻断为 `linalg.index` 相关 generic 未降低，仍建议使用 `--convert-linalg-to-loops` 作为过渡方案。
+- 2026-03-23 | generic fallback 修复：`LinalgGenericToVIRPattern` 对 cast body op 的前置检查改为“识别后直接放行至 fallback”，避免误判为 unsupported；`tests/Conversion/linalg-index-generic-to-scf-fallback.mlir` 通过。
+- 2026-03-23 | direct VIR 链路状态刷新：`vecadd/softmax/layernorm` 三个 `linalg_bufferized_no_vec_no_loops.mlir` 在不加 `--convert-linalg-to-loops` 的统一 pipeline 下均可由 `mlir-runner` 返回 0。
+- 2026-03-23 | fp16/fp32 cast 现状确认：`arith.extf/truncf` 仍不能直接在 `!vir.vec` 上建模，继续采用 cast-generic 的 `scf.for` fallback；新增 `tests/Conversion/linalg-generic-cast-to-scf-fallback-extf-f16-f32.mlir` 与 `tests/Conversion/linalg-generic-cast-to-scf-fallback-truncf-f32-f16.mlir` 作为稳定性回归。
